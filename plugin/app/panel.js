@@ -162,7 +162,7 @@ function showMemory(item) {
   byId('editor-title').textContent = item ? '编辑记忆' : '新建记忆';
   byId('editor-detail').textContent = item
     ? `${item.origin === 'automatic' ? '自动记录' : '手动保存'} · 更新于 ${new Date(item.updated).toLocaleString('zh-CN')}${isFixedMemory(item) ? ' · 用户固定' : ''}`
-    : '填写跨项目通用的偏好或长期约定。';
+    : '填写适用于日常交流或多个项目的偏好与长期约定。';
   updateControls();
   renderRows();
 }

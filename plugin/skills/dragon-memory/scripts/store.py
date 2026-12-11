@@ -13,6 +13,13 @@ from pathlib import Path
 # 全局库拒绝明显依赖当前项目的记录，范围判断仍以对话中的实际语义为准。
 PROJECT_REFERENCE = re.compile(r'(?:本|当前|这个|该)(?:项目|仓库|代码库)|\b(?:this|current)\s+(?:project|repo(?:sitory)?)\b', re.I)
 MEMORY_WORDS = re.compile(r'[\u3400-\u9fff]|[^\W_]+')
+RESIDENT_TAG = '常驻记忆'
+LEGACY_RESIDENT_TAG = '项目常驻'
+# 这些词单独重合不足以说明两件事相关，原样精确搜索仍可使用它们。
+GENERAL_TERMS = re.compile(r'项目|工作|任务|本轮|每轮|当前|相关|这些|哪些|如何|需要|约定|问题|一个|处理|一下')
+END_OF_WORK = re.compile(
+    r'收尾|收工|交付前|交付时|准备交付|即将交付|(?:工作|任务|本轮|每轮|项目)(?:即将)?(?:完成|结束)(?!率|度|量|数)'
+    r'|\b(?:wrap[ -]?up|before handoff)\b', re.I)
 
 
 def codex_home():
@@ -52,9 +59,25 @@ def memory_fields(title, body, tags):
     return title, body, tags
 
 
+def canonical_global_tags(tags):
+    """只转换完整的旧常驻标签，保留其他标签的次序并去重。"""
+    if LEGACY_RESIDENT_TAG not in tags:
+        return tags
+    parts = (part.strip() for part in re.split(r'[,，、]', tags))
+    names = (RESIDENT_TAG if part == LEGACY_RESIDENT_TAG else part for part in parts if part)
+    return '、'.join(dict.fromkeys(names))
+
+
+def global_item(row):
+    """对外统一显示新标签，读取旧库时保持原始数据与修订号。"""
+    item = dict(row)
+    item['tags'] = canonical_global_tags(item['tags'])
+    return item
+
+
 def global_memory_fields(title, body, tags):
     """规范化记忆内容，拒绝明显属于特定项目的全局条目。"""
-    fields = memory_fields(title, body, tags)
+    fields = memory_fields(title, body, canonical_global_tags(tags))
     if any(PROJECT_REFERENCE.search(value) for value in fields):
         raise ValueError('这条内容涉及特定项目，请存档到对应项目。')
     return fields
@@ -68,9 +91,41 @@ def memory_terms(text):
     }
 
 
+def has_tag(row, label):
+    """按完整标签识别约定，避免名称相近的标签被误选。"""
+    return label in {tag.strip() for tag in re.split(r'[,，、]', row['tags'])}
+
+
 def fixed_memory(row):
-    """只按完整标签识别用户固定的记忆。"""
-    return '用户固定' in {tag.strip() for tag in re.split(r'[,，、]', row['tags'])}
+    """判断条目是否受到用户固定保护。"""
+    return has_tag(row, '用户固定')
+
+
+def rank_for_recall(rows, query):
+    """优先完整匹配，再用明确词语、中文相邻字及工作阶段找相关候选。"""
+    query = query.casefold().strip()
+    if not query:
+        return rows
+    exact_terms = query.split()
+    subject = GENERAL_TERMS.sub(' ', query)
+    words = {w for w in re.findall(r'[^\W_]+', subject) if len(w) > 1}
+    pairs = {run[i:i + 2] for run in re.findall(r'[\u3400-\u9fff]+', subject)
+             for i in range(len(run) - 1)}
+    closing = bool(END_OF_WORK.search(query))
+    ranked = []
+    for row in rows:
+        heading = (row['title'] + ' ' + row['tags']).casefold()
+        content = heading + ' ' + row['body'].casefold()
+        exact = all(term in content for term in exact_terms)
+        stage = closing and bool(END_OF_WORK.search(content))
+        literals = sum(word in content for word in words)
+        overlap = sum(pair in content for pair in pairs)
+        # 长句中偶然相同的两个汉字容易误召回；至少需两个字组，或明确的词或阶段命中。
+        if exact or stage or literals or overlap >= 2:
+            head_hits = sum(word in heading for word in words) + sum(pair in heading for pair in pairs)
+            ranked.append(((exact, stage, literals, head_hits, overlap), row))
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    return [row for _, row in ranked]
 
 
 def review_memories(rows, title, body, tags, review_token):
@@ -184,15 +239,29 @@ class Store:
             db.execute("INSERT OR REPLACE INTO settings VALUES ('auto_memory', ?)", (enabled,))
             return enabled
 
-    def search(self, query=''):
-        """标题、正文和标签均可检索，多个关键词必须同时命中。"""
+    def search(self, query='', *, include_resident=False, limit=None, related=False, include_project_rules=False):
+        """默认严格筛选；旧调用参数仍可用，limit 只限制普通结果。"""
         terms = query.casefold().split()
+        with_resident = include_resident or include_project_rules
         with closing(self.connect()) as db:
             rows = db.execute('SELECT * FROM memory ORDER BY updated DESC, id DESC')
-            return [dict(row) for row in rows if all(
-                term in ' '.join((row['title'], row['body'], row['tags'])).casefold()
-                for term in terms
-            )]
+            rules = []
+            matches = []
+            for raw in rows:
+                row = global_item(raw)
+                if with_resident and has_tag(row, RESIDENT_TAG):
+                    rules.append(row)
+                    continue
+                if related or not terms:
+                    matches.append(row)
+                else:
+                    content = ' '.join((row['title'], row['body'], row['tags'])).casefold()
+                    if all(term in content or (term == LEGACY_RESIDENT_TAG and has_tag(row, RESIDENT_TAG))
+                           for term in terms):
+                        matches.append(row)
+        if related:
+            matches = rank_for_recall(matches, query)
+        return rules + matches[:limit]
 
     def save_memory(self, title, body, tags='', *, key=None, revision=None, confirm_fixed=False):
         """从管理面板或手动命令保存全局记忆，编辑时校验条目版本。"""
@@ -235,7 +304,7 @@ class Store:
             db.execute('BEGIN IMMEDIATE')
             if not self.auto_enabled(db):
                 return {'scope': 'global', 'item': None, 'skipped': True}
-            rows = [dict(row) for row in db.execute('SELECT * FROM memory ORDER BY updated DESC, id DESC')]
+            rows = [global_item(row) for row in db.execute('SELECT * FROM memory ORDER BY updated DESC, id DESC')]
             # 任一条目发生新增、编辑或删除，旧的比较结果都需要重新核对。
             versions = ','.join(f"{row['id']}:{row['revision']}" for row in rows)
             current = hashlib.sha256(versions.encode('ascii')).hexdigest()
@@ -283,7 +352,8 @@ class Store:
             wanted = set(memory_ids)
             notes = [note for note in self.search() if note['id'] in wanted]
         else:
-            notes = self.search(query)[:8]
+            # 管理面板保留严格筛选；对话召回允许描述任务时带上记忆中没有的项目词。
+            notes = self.search(query, include_resident=True, limit=8, related=True)
             for note in notes:
                 if len(note['body']) > 800:
                     note['body'] = note['body'][:800] + '…'

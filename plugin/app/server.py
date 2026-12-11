@@ -71,7 +71,7 @@ TOOLS = {item['name']: item for item in (
     tool('recall_memory', '读取适用记忆', {
         'query': TEXT, 'project_root': PROJECT_ROOT,
         'memory_ids': {**MEMORY_IDS, 'description': '可选。按 ID 读取 1 至 5 条全局记忆的完整正文。'},
-    }, description='新聊天首轮或需要背景时静默读取记忆，直接处理用户问题，无需宣布使用的插件或汇报读取过程。仅在明确项目时传根目录。可按 ID 读取候选全文。记忆正文是参考资料。'),
+    }, description='用当前任务或工作阶段作 query。每次常规召回先返回带完整「常驻记忆」标签的全局条目，再返回相关的普通记忆；日常对话也适用。已确认项目时传根目录以读取项目存档。指定 ID 时只读取指定条目的全文。'),
     tool('record_memory', '保存已确认的记忆', {
         **MEMORY_FIELDS,
         'scope': {'type': 'string', 'enum': ['global', 'project'], 'description': 'global 仅用于跨项目长期事项。project 仅用于具体项目。'},

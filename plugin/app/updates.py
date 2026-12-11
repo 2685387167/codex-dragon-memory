@@ -25,6 +25,7 @@ MARKETPLACE = 'dragon-local'
 PLUGIN_ID = f'dragon-memory@{MARKETPLACE}'
 MANIFEST = Path('.codex-plugin/plugin.json')
 CATALOG = Path('.agents/plugins/marketplace.json')
+PERSONA_TEMPLATE = Path('初始化人设卡.md')
 VERSION = re.compile(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-dev\.([1-9][0-9]*))?')
 SNAPSHOT = re.compile(r'(.+)-(?:[0-9a-f]{40}|[0-9a-f]{64})')
 INCOMING = re.compile(r'\.incoming-[a-z0-9_]{8}')
@@ -60,14 +61,14 @@ def github_api(path):
 
 
 def unpack_package(data, root, version):
-    """只解包插件和市场清单，拒绝越界、重复路径及特殊文件。"""
+    """提取插件、市场清单和可选的人设模板，兼容早期发布包。"""
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         entries = [entry for entry in archive.infolist() if not entry.is_dir()]
         if len(entries) > 1000 or sum(entry.file_size for entry in entries) > MAX_ARCHIVE:
             raise ValueError('更新包体积超过限制。')
         for entry in entries:
             _, _, relative = entry.filename.partition('/')
-            if relative != CATALOG.as_posix() and not relative.startswith('plugin/'):
+            if relative not in (CATALOG.as_posix(), PERSONA_TEMPLATE.name) and not relative.startswith('plugin/'):
                 continue
             parts = relative.split('/')
             if any(not part or part.endswith(('.', ' ')) or UNSAFE_PATH.search(part) for part in parts):
@@ -93,6 +94,27 @@ def validate_package(root, version):
                        for entry in catalog.get('plugins', []))
             or not (root / 'plugin/.mcp.json').is_file()):
         raise ValueError('更新包与已确认的发布版本不一致。')
+
+
+def initialize_persona(home, template):
+    """首次安装时发布完整模板，保留已有卡片、空文件和链接。"""
+    target = home / 'AGENTS.md'
+    override = home / 'AGENTS.override.md'
+    if os.path.lexists(target) or os.path.lexists(override):
+        return
+    with tempfile.TemporaryDirectory(dir=home) as temp:
+        staged = Path(temp) / target.name
+        shutil.copyfile(template, staged)
+        if os.path.lexists(override):
+            return
+        try:
+            # 同盘发布；即使其他进程刚刚创建了目标，也不会覆盖它。
+            if os.name == 'nt':
+                staged.rename(target)
+            else:
+                os.link(staged, target)
+        except FileExistsError:
+            pass
 
 
 class Updates:
@@ -176,11 +198,11 @@ class Updates:
             raise ValueError('Codex 未完成更新安装，请重试。') from error
         return json.loads(result.stdout)
 
-    def installed_version(self):
-        """读取当前实际启用的版本，避免其他窗口重复安装或降级。"""
+    def installed_version(self, *, include_disabled=False):
+        """读取已启用版本；识别首次安装时也计入已停用的插件。"""
         entries = self.cli('list', '--marketplace', MARKETPLACE).get('installed', [])
         return next((entry['version'] for entry in entries
-                     if entry.get('pluginId') == PLUGIN_ID and entry.get('enabled')), None)
+                     if entry.get('pluginId') == PLUGIN_ID and (include_disabled or entry.get('enabled'))), None)
 
     def marketplace_source(self, *, allow_missing=False):
         """读取已登记的本地安装源，避免迁移其他插件或管理策略。"""
@@ -268,7 +290,7 @@ class Updates:
         """首次安装以及从旧更新器迁移时，使用稳定的本地安装源。"""
         version = self.version
         validate_package(package_root, version)
-        paths = [CATALOG, *sorted(file.relative_to(package_root)
+        paths = [CATALOG, PERSONA_TEMPLATE, *sorted(file.relative_to(package_root)
                                  for file in (package_root / 'plugin').rglob('*')
                                  if file.is_file() and '__pycache__' not in file.parts
                                  and file.suffix not in ('.pyc', '.pyo'))]
@@ -286,6 +308,13 @@ class Updates:
 
         self.home.mkdir(parents=True, exist_ok=True)
         with closing(self.connect()) as db, db:
+            # 先持久记录首次安装资格。CLI 已安装成功但写卡失败时，重试仍可完成初始化。
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('CREATE TABLE IF NOT EXISTS persona_setup (id INTEGER PRIMARY KEY CHECK(id = 1), pending INTEGER NOT NULL)')
+            if db.execute('SELECT 1 FROM persona_setup WHERE id = 1').fetchone() is None:
+                fresh = self.installed_version(include_disabled=True) is None
+                db.execute('INSERT INTO persona_setup VALUES (1, ?)', (fresh,))
+            db.commit()
             db.execute('BEGIN IMMEDIATE')
             previous = self.installed_version()
             if previous and version_key(previous) > version_key(version):
@@ -298,6 +327,9 @@ class Updates:
                     raise ValueError('Codex 尚未确认新版本已启用。')
             else:
                 self.activate_marketplace(destination, version)
+            if db.execute('SELECT pending FROM persona_setup WHERE id = 1').fetchone()[0]:
+                initialize_persona(self.home, destination / PERSONA_TEMPLATE)
+                db.execute('UPDATE persona_setup SET pending = 0 WHERE id = 1')
             self.cleanup_snapshots(destination)
         return version
 
