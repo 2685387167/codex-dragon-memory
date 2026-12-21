@@ -13,6 +13,8 @@
       <h1>龙娘人设与记忆</h1>
       <button id="update-button" type="button" aria-describedby="update-status" disabled>检查更新中…</button>
     </header>
+    <p id="connection-notice" role="status" aria-live="polite"></p>
+    <p id="security-alert" role="alert" hidden></p>
     <nav class="tabs" role="tablist" aria-label="管理功能">
       <button id="persona-tab" role="tab" aria-selected="true" aria-controls="persona">人设卡</button>
       <button id="memory-tab" role="tab" aria-selected="false" aria-controls="memory" tabindex="-1">全局记忆</button>
@@ -24,11 +26,12 @@
         <div class="card-heading">
           <div>
             <h2><label for="persona-text">全局人设卡</label></h2>
-            <p>保存到 Codex 全局设定，新聊天会使用更新后的内容。</p>
+            <p>保存到 Codex 全局设定。已有聊天可在下一轮读取新设定。</p>
           </div>
           <code id="persona-file">AGENTS.md</code>
         </div>
         <textarea id="persona-text" spellcheck="false" disabled></textarea>
+        <p id="persona-notice" role="status" aria-live="polite"></p>
         <div class="actions">
           <button id="reload-persona" type="button" disabled>重新加载</button>
           <button id="save-persona" type="button" class="primary" disabled>保存人设</button>
@@ -43,6 +46,14 @@
           <p id="auto-detail">聊天中明确表达的长期偏好可以自动保存，无需说「记住」。项目事项归档到各自的项目目录。</p>
         </div>
         <input id="auto-memory" type="checkbox" role="switch" aria-describedby="auto-detail" disabled>
+      </div>
+      <div class="card memory-settings notice-settings">
+        <div>
+          <h2>记忆变更提示 <span class="optional">可选</span></h2>
+          <p>人设或全局记忆变化时，向已有聊天提供简短原文。添加独立标签「仅检索」或「私密」可隐藏该条记忆的预览，仍可正常检索。</p>
+          <p id="notice-detail" role="status" aria-live="polite">正在读取用户配置…</p>
+        </div>
+        <button id="notice-action" type="button" aria-describedby="notice-detail" disabled>添加提示</button>
       </div>
       <div class="memory-grid">
         <div class="card memory-list">
@@ -78,9 +89,16 @@
     <section id="history" role="tabpanel" aria-labelledby="history-tab" hidden>
       <div class="card">
         <div class="card-heading">
-          <h2>近期正式版本</h2>
-          <code id="installed-version"></code>
+          <h2>本机版本</h2>
+          <p id="installed-version">正在核对本机版本…</p>
+          <p id="security-summary">正在读取启动安全检查结果…</p>
+          <p>聊天可能使用独立连接。可在对应聊天中询问“记忆插件当前运行什么版本？”</p>
         </div>
+        <div class="notice-intro">
+          <p><strong>记忆变更提示</strong> 可让已有聊天在下次发消息时按新的人设和约定回答。只在有变化时提供简短提示。</p>
+          <button id="notice-link" type="button">前往全局记忆</button>
+        </div>
+        <h2>近期正式版本</h2>
         <div id="history-rows"><p class="empty">正在读取更新记录…</p></div>
       </div>
     </section>

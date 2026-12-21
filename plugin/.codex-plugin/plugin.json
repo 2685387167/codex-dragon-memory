@@ -1,12 +1,12 @@
 {
   "name": "dragon-memory",
-  "version": "1.3.2",
-  "description": "在本机管理 Codex 的龙娘人设卡和全局记忆，并在对话中自动归档项目记录。",
+  "version": "1.3.3",
+  "description": "在本机管理人设、全局记忆和项目存档。可选记忆变更提示，让已有聊天及时察觉新约定。",
   "skills": "./skills/",
   "interface": {
     "displayName": "龙娘人设与记忆",
-    "shortDescription": "编辑人设卡，管理全局记忆和自动记忆开关。",
-    "longDescription": "在中文面板中管理龙娘人设和全局记忆。对话中确认的项目事项会归档到各自的项目目录。",
+    "shortDescription": "管理人设与记忆，可为已有聊天添加记忆变更提示。",
+    "longDescription": "在中文面板中编辑人设、管理全局记忆，按项目归档已确认的事项。「全局记忆」页可选配记忆变更提示。仅在变更时提醒已有聊天应用新人设、核对更新后的约定。普通记忆会附简短原文。默认不添加，首次使用需在 Codex 中信任用户钩子。",
     "category": "Productivity",
     "capabilities": ["Read", "Write"],
     "defaultPrompt": ["打开龙娘人设与记忆管理面板。", "列出我保存的全局记忆。"],

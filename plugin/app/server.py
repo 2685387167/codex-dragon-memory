@@ -5,14 +5,18 @@ import hashlib
 import json
 import sqlite3
 import sys
+import threading
+from collections import OrderedDict
 from pathlib import Path
 
+from notices import configure_notices, notice_status
 from updates import Updates
 
 # 侧栏和聊天命令共用本地记忆存储；仅版本检测和下载访问 GitHub。
 APP_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(APP_DIR.parent / 'skills' / 'dragon-memory' / 'scripts'))
-from store import Store
+from store import QUERY_LIMIT, RECENT_LIMIT, Store
+from change_context import detect
 
 TITLE = '龙娘人设与记忆'
 URI = 'ui://dragon-memory/panel'
@@ -20,6 +24,8 @@ MIME = 'text/html;profile=mcp-app'
 RESOURCE = {'uri': URI, 'name': TITLE, 'mimeType': MIME}
 STORE = Store()
 UPDATES = Updates(APP_DIR.parent, STORE)
+# 仅在当前服务进程内区分最近的聊天。服务重启后由各聊天首次提交重新建立基线。
+SEEN_REVISIONS = OrderedDict()
 
 
 def tool(name, title, properties=None, required=(), *, write=False, destructive=False, description=None):
@@ -55,9 +61,13 @@ if icon_path.is_file():
 
 TOOLS = {item['name']: item for item in (
     PANEL,
-    tool('read_persona', '读取人设卡'),
+    tool('read_persona', '读取人设卡', {'known_version': TEXT}),
     tool('save_persona', '保存人设卡', {'version': TEXT, 'text': TEXT}, ('version', 'text'), write=True),
-    tool('list_memories', '筛选全局记忆', {'query': TEXT}),
+    tool('list_memories', '筛选全局记忆', {'query': TEXT, 'known_version': TEXT, 'selected_id': NUMBER}),
+    tool('memory_changes', '核对人设与全局记忆变更', {'session': TEXT}, ('session',)),
+    tool('notice_status', '查看用户级记忆变更提示配置'),
+    tool('configure_notices', '添加或移除用户级记忆变更提示', {'add': BOOLEAN, 'version': TEXT},
+         ('add', 'version'), write=True, destructive=True),
     tool('add_memory', '新增全局记忆', MEMORY_FIELDS, ('title', 'body', 'tags'), write=True),
     tool('edit_memory', '修改全局记忆', {**IDENTITY, **MEMORY_FIELDS, 'confirm_fixed': CONFIRM_FIXED},
          (*IDENTITY, 'title', 'body', 'tags'), write=True),
@@ -65,18 +75,22 @@ TOOLS = {item['name']: item for item in (
          write=True, destructive=True),
     tool('get_auto_memory', '查看自动记忆开关'),
     tool('set_auto_memory', '设置自动记忆开关', {'enabled': BOOLEAN}, ('enabled',), write=True),
+    tool('memory_status', '检查当前记忆连接',
+         description='本机核对当前聊天实际连接的记忆服务版本、已启用版本和是否需要重载。仅诊断当前连接。'),
     tool('check_updates', '检查正式发布的更新', {'refresh': BOOLEAN}),
     tool('install_update', '安装用户确认的更新', {'commit': TEXT}, ('commit',), write=True),
     tool('update_history', '读取插件更新记录'),
     tool('recall_memory', '读取适用记忆', {
-        'query': TEXT, 'project_root': PROJECT_ROOT,
+        'query': {**TEXT, 'description': '对象和主题用顿号分隔。保留完整术语和关键限定，指定原文时不改写。'},
+        'project_root': PROJECT_ROOT,
         'memory_ids': {**MEMORY_IDS, 'description': '可选。按 ID 读取 1 至 5 条全局记忆的完整正文。'},
-    }, description='用当前任务或工作阶段作 query。每次常规召回先返回带完整「常驻记忆」标签的全局条目，再返回相关的普通记忆；日常对话也适用。已确认项目时传根目录以读取项目存档。指定 ID 时只读取指定条目的全文。'),
+    }, description=('按任务或阶段查。执行约定先读适用正文 body，末尾…用 memory_ids 查全文。'
+                    f'常驻优先，另列最多 {QUERY_LIMIT} 条，空查最近 {RECENT_LIMIT} 条。')),
     tool('record_memory', '保存已确认的记忆', {
         **MEMORY_FIELDS,
         'scope': {'type': 'string', 'enum': ['global', 'project'], 'description': 'global 仅用于跨项目长期事项。project 仅用于具体项目。'},
         'project_root': PROJECT_ROOT,
-        'automatic': {'type': 'boolean', 'description': '随对话自动记录填写 true。主人明确要求记住时填写 false。'},
+        'automatic': {'type': 'boolean', 'description': '随对话自动记录填写 true。用户明确要求记住时填写 false。'},
         'review_token': {'type': 'string', 'description': '全局自动记忆返回 action=review 时使用返回的标记再次提交。'},
         'merge_ids': {**MEMORY_IDS, 'description': '比较后选出的同一偏好的自动条目，首个 ID 为保留条目。新增独立记忆传空数组。'},
     }, ('scope', 'title', 'body', 'automatic'), write=True,
@@ -90,20 +104,33 @@ def persona_data(path, data):
     return {'filename': path.name, 'version': version, 'text': data.decode('utf-8-sig')}
 
 
+def memory_changes(session):
+    """向当前聊天返回一次变更提示，不读取聊天正文。"""
+    return detect(STORE, SEEN_REVISIONS, session)
+
+
 def run_tool(name, arguments):
-    """处理已校验的请求，工具只能访问人设卡和本插件的记忆库。"""
+    """处理已校验的请求，变更提示配置仅供面板使用。"""
     match name:
         case 'open_panel':
             return {'title': TITLE}
         case 'read_persona':
-            return persona_data(*STORE.read_persona())
+            card = persona_data(*STORE.read_persona())
+            return {'unchanged': True} if arguments.get('known_version') == card['version'] else card
         case 'save_persona':
             path, current = STORE.read_persona()
             if arguments['version'] != persona_data(path, current)['version']:
                 raise ValueError('人设卡已在别处更新。请先复制你的修改，再重新加载。')
             return persona_data(*STORE.save_persona(path, current, arguments['text']))
         case 'list_memories':
-            return {'items': STORE.search(arguments.get('query', ''))}
+            return STORE.panel_memories(arguments.get('query', ''), arguments.get('known_version'),
+                                        arguments.get('selected_id'))
+        case 'memory_changes':
+            return memory_changes(arguments['session'])
+        case 'notice_status':
+            return notice_status(STORE.home)
+        case 'configure_notices':
+            return configure_notices(STORE.home, arguments['add'], arguments['version'])
         case 'add_memory' | 'edit_memory':
             return STORE.save_memory(arguments['title'], arguments['body'], arguments['tags'],
                                      key=arguments.get('id'), revision=arguments.get('revision'),
@@ -114,6 +141,8 @@ def run_tool(name, arguments):
             return {'deleted': arguments['id']}
         case 'get_auto_memory' | 'set_auto_memory':
             return {'enabled': STORE.automatic(arguments.get('enabled'))}
+        case 'memory_status':
+            return UPDATES.connection_status()
         case 'check_updates':
             return UPDATES.state(refresh=arguments.get('refresh', False))
         case 'install_update':
@@ -121,7 +150,9 @@ def run_tool(name, arguments):
         case 'update_history':
             return {'items': UPDATES.release_history()}
         case 'recall_memory':
-            return STORE.recall(arguments.get('query', ''), arguments.get('project_root'), arguments.get('memory_ids'))
+            result = STORE.recall(arguments.get('query', ''), arguments.get('project_root'), arguments.get('memory_ids'))
+            result['running_version'] = UPDATES.version
+            return result
         case 'record_memory':
             return STORE.record(arguments['scope'], arguments['title'], arguments['body'], arguments.get('tags', ''),
                                 project_root=arguments.get('project_root'), automatic=arguments['automatic'],
@@ -144,7 +175,7 @@ def call(params):
             if type(value) is not expected or (kind == 'array' and any(type(item) is not int for item in value)):
                 raise ValueError(f'参数 {key} 类型无效。')
         result = run_tool(name, arguments)
-        if name in ('recall_memory', 'record_memory'):
+        if name in ('recall_memory', 'record_memory', 'memory_status', 'memory_changes'):
             message = json.dumps(result, ensure_ascii=False)
         else:
             message = '已打开龙娘人设与记忆管理面板。' if name == 'open_panel' else '操作成功。'
@@ -157,19 +188,20 @@ def request(method, params):
     """响应 MCP 握手、工具发现及应用资源读取。"""
     match method:
         case 'initialize':
-            UPDATES.state(refresh=True)
+            # 后台按宿主去重，握手和聊天不等待网络结果。
+            threading.Thread(target=UPDATES.startup, daemon=True).start()
             version = params.get('protocolVersion')
             supported = ('2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25')
             return {'protocolVersion': version if version in supported else supported[-1],
                     'capabilities': {'tools': {}, 'resources': {}},
                     'serverInfo': {'name': 'dragon_memory', 'title': TITLE, 'version': UPDATES.version},
-                    'instructions': ('用户要打开面板时用 open_panel。例行调用 recall_memory 和自动记录在后台完成。'
-                                     '普通新聊天直接回答用户，不以插件或技能名称开场。用户询问插件或记忆管理时按需说明。'
-                                     '对话中确认了新的长期偏好、约定或项目结论时，在本轮回复前用 record_memory 主动记录，传 automatic: true。'
-                                     '“我平时习惯……”或“以后每次都……”这类明确表达也适用，即使用户没有提到记忆或同时交代了其他任务。'
-                                     '全局自动记忆返回 action=review 时，在回复前比较候选并完成第二次调用：同义表述去重，同一偏好的补充整理成一条，'
-                                     '更正只替换冲突部分，独立偏好分别保存。保护带有「用户固定」标签的记忆，用户提出变更后须再次确认。'
-                                     '全局库只收跨项目内容，项目专属内容只写入对应项目。')}
+                    'instructions': ('面板用 open_panel。静默召回和记录，日常开场不提插件或技能名。'
+                                     '回顾时提取对象和主题，用顿号分隔后一次传给 recall_memory。先读正文。'
+                                     '确认长期偏好、约定或项目结论时，回复前主动调用 record_memory（automatic: true）。'
+                                     '即使没说记住或另有任务，“我平时习惯”“以后每次都”等也适用。'
+                                     '全局只存跨项目内容，项目事项只存对应项目。'
+                                     'action=review 时回复前比较候选再调用。去重、合并补充，只改冲突，独立项另存。'
+                                     '「用户固定」不自动改，手动变更须再确认。')}
         case 'ping':
             return {}
         case 'tools/list':

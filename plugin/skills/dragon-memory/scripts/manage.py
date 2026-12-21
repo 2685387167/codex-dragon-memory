@@ -5,6 +5,8 @@ import json
 import sqlite3
 import sys
 
+# 命令行和 MCP 一样不向已校验的安装目录写入字节码。
+sys.dont_write_bytecode = True
 from store import Store
 
 

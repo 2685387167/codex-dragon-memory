@@ -59,8 +59,10 @@ const memoryRows = byId('memory-rows');
 const memorySearch = byId('memory-search');
 const autoMemory = byId('auto-memory');
 const confirmDialog = byId('confirm-dialog');
-const searchState = { sequence: 0, timer: null, pending: 0, rows: [], query: null };
+const searchState = { sequence: 0, timer: null, pending: 0, rows: [], query: null, version: null, selection: null };
+let autoChange = 0;
 let persona = null;
+let readingPersona = false;
 let selected = null;
 let connected = false;
 let writing = false;
@@ -79,10 +81,12 @@ async function perform(action) {
   }
 }
 
-function confirmAction(title, description, label) {
+function confirmAction(title, description, label, destructive = true) {
   byId('confirm-title').textContent = title;
   byId('confirm-description').textContent = description;
   byId('confirm-action').textContent = label;
+  byId('confirm-action').classList.toggle('danger', destructive);
+  byId('confirm-action').classList.toggle('primary', !destructive);
   confirmDialog.returnValue = 'cancel';
   confirmDialog.showModal();
   return new Promise((resolve) => {
@@ -108,7 +112,29 @@ function showPersona(value) {
   personaText.value = value.text;
   personaText.disabled = false;
   byId('persona-file').textContent = value.filename;
+  byId('persona-notice').textContent = '';
   updateControls();
+}
+
+// 回到面板或人设栏目时核对磁盘版本，保护正在输入的草稿。
+async function refreshPersona() {
+  if (!connected || !persona || writing || readingPersona || confirmDialog.open
+    || document.hidden || byId('persona').hidden) return;
+  const previous = persona;
+  readingPersona = true;
+  try {
+    const current = await call('read_persona', { known_version: previous.version });
+    if (previous !== persona || writing || confirmDialog.open) return;
+    if (current.unchanged || current.version === previous.version) {
+      byId('persona-notice').textContent = '';
+    } else if (personaChanged()) {
+      byId('persona-notice').textContent = '人设卡已在别处更新。已保留当前草稿，可先复制修改再点“重新加载”。';
+    } else {
+      showPersona(current);
+    }
+  } finally {
+    readingPersona = false;
+  }
 }
 
 function updateControls() {
@@ -138,14 +164,16 @@ async function write(action) {
 
 byId('reload-persona').addEventListener('click', () => perform(async () => {
   if (personaChanged() && !await confirmAction('放弃本次修改？', '重新加载会读取磁盘上的人设卡。', '重新加载')) return;
-  showPersona(await call('read_persona'));
-  status('已重新加载人设卡。');
+  await write(async () => {
+    showPersona(await call('read_persona'));
+    status('已重新加载人设卡。');
+  });
 }));
 byId('save-persona').addEventListener('click', () => {
   if (persona === null || !personaChanged()) return;
   write(async () => {
     showPersona(await call('save_persona', { version: persona.version, text: personaText.value }));
-    status('人设已保存。新聊天将读取更新后的内容。');
+    status('人设已保存。可在下一轮对话中查看效果。');
   });
 });
 
@@ -205,14 +233,39 @@ async function refreshMemory({ background = false } = {}) {
   searchState.timer = null;
   const sequence = ++searchState.sequence;
   const query = memorySearch.value;
+  const autoAtRequest = autoChange;
   searchState.pending += 1;
   try {
-    const { items } = await call('list_memories', { query });
+    const args = { query };
+    if (selected && query.trim()) args.selected_id = selected.id;
+    if (background && searchState.query === query && searchState.version) {
+      args.known_version = searchState.version;
+    }
+    const result = await call('list_memories', args);
     if (sequence !== searchState.sequence || (background && (writing || confirmDialog.open))) return;
-    const fresh = items.find((item) => item.id === selected?.id);
-    const updateEditor = selected && !memoryChanged()
-      && (fresh ? fresh.revision !== selected.revision : !query.trim());
-    // 列表未改变时保留节点，避免定期刷新打断键盘焦点。
+    if (autoAtRequest === autoChange && !autoMemory.disabled && typeof result.automatic === 'boolean') {
+      autoMemory.checked = result.automatic;
+    }
+    // 外部更新时可能有本地草稿。撤销草稿后，仍要用已同步的列表刷新编辑区。
+    const items = result.unchanged ? searchState.rows : result.items;
+    if (!result.unchanged) {
+      searchState.version = result.version;
+      searchState.selection = result.selection ?? null;
+    }
+    const hiddenItem = searchState.selection;
+    const fresh = items.find((item) => item.id === selected?.id)
+      ?? (hiddenItem?.id === selected?.id ? hiddenItem : null);
+    // 请求期间可能切换选择。只有查过当前编号时，缺失才表示已删除。
+    const changed = selected && (fresh ? fresh.revision !== selected.revision
+      : !query.trim() || args.selected_id === selected.id);
+    const updateEditor = changed && !memoryChanged();
+    if (changed && !updateEditor) {
+      byId('editor-detail').textContent = fresh
+        ? '这条记忆已在别处更新，已保留当前草稿。'
+        : '这条记忆已在别处删除，请先复制需要保留的草稿。';
+    }
+    // 列表未改变时保留节点，避免刷新打断键盘焦点。
+    if (!updateEditor && result.unchanged) return;
     if (!updateEditor && searchState.query === query && searchState.rows.length === items.length
       && searchState.rows.every((item, index) => item.id === items[index].id && item.revision === items[index].revision)) return;
     searchState.query = query;
@@ -263,6 +316,7 @@ for (const input of [personaText, memoryTitle, memoryTags, memoryBody]) {
 }
 
 autoMemory.addEventListener('change', () => perform(async () => {
+  ++autoChange;
   const next = autoMemory.checked;
   autoMemory.disabled = true;
   try {
@@ -273,7 +327,67 @@ autoMemory.addEventListener('change', () => perform(async () => {
     autoMemory.checked = !next;
     throw error;
   } finally {
+    ++autoChange;
     autoMemory.disabled = false;
+  }
+}));
+
+// 配置存在只说明已写入用户文件，是否受信任由 Codex 管理。
+const noticeButton = byId('notice-action');
+const noticeDetail = byId('notice-detail');
+let noticeConfig = null;
+let noticeBusy = false;
+
+function showNotices(config) {
+  noticeConfig = config;
+  const added = config.state === 'configured';
+  const custom = config.state === 'custom';
+  noticeButton.hidden = custom;
+  noticeButton.textContent = added ? '移除提示' : '添加提示';
+  noticeDetail.dataset.error = 'false';
+  noticeDetail.textContent = custom ? '检测到自定义规则，请在 Codex「设置 → 钩子」中管理。'
+    : added ? '已配置。请在「设置 → 钩子」中核对用户配置的 memory_changes，首次使用需点击「信任」。'
+      : '未配置。添加后需在 Codex 中信任一次，普通插件升级通常可沿用。';
+}
+
+async function refreshNotices() {
+  if (!connected || noticeBusy || confirmDialog.open || memoryPanel.hidden || document.hidden) return;
+  noticeBusy = noticeButton.disabled = true;
+  try {
+    showNotices(await call('notice_status'));
+  } catch (error) {
+    noticeConfig = null;
+    noticeButton.hidden = false;
+    noticeButton.textContent = '重试读取';
+    noticeDetail.dataset.error = 'true';
+    noticeDetail.textContent = error.message;
+  } finally {
+    noticeBusy = noticeButton.disabled = false;
+  }
+}
+
+noticeButton.addEventListener('click', () => perform(async () => {
+  if (noticeBusy || writing) return;
+  if (!noticeConfig) return refreshNotices();
+  const { state, version } = noticeConfig;
+  if (state === 'custom') return;
+  const add = state === 'missing';
+  const details = add
+    ? '将在用户 hooks.json 中添加 UserPromptSubmit 规则。发消息时仅把会话编号交给 dragon_memory 的 memory_changes。人设改动行、变更记忆的标题和短正文可进入各聊天的模型上下文，合计最多 400 字符。预览不按内容过滤。添加独立标签「仅检索」或「私密」可隐藏该条记忆的预览。升级后同名工具的实现可能变化。首次使用请到「设置 → 钩子」审阅并信任。'
+    : '将从用户 hooks.json 中移除这条规则，保留其他钩子、记忆和人设。停用或卸载插件前建议先移除。';
+  if (!await confirmAction(add ? '添加记忆变更提示？' : '移除记忆变更提示？',
+    details, add ? '添加配置' : '移除配置', !add)) return;
+  noticeBusy = noticeButton.disabled = true;
+  try {
+    showNotices(await call('configure_notices', { add, version }));
+    status('配置已更新。请在 Codex「设置 → 钩子」中重新加载钩子。');
+  } catch (error) {
+    noticeConfig = null;
+    noticeDetail.textContent = error.message;
+    noticeDetail.dataset.error = 'true';
+    noticeButton.textContent = '重新读取';
+  } finally {
+    noticeBusy = noticeButton.disabled = false;
   }
 }));
 
@@ -286,6 +400,30 @@ let availableUpdate = null;
 let installingUpdate = false;
 let updateCheckBusy = false;
 let updatePoll = null;
+
+// 面板连接和聊天连接可能不同，本机诊断结果独立于 GitHub 检查状态。
+function showConnection(info) {
+  const installed = info.installed || '未确认';
+  byId('installed-version').textContent = `面板连接 ${info.running} · 已启用 ${installed}`;
+  byId('connection-notice').textContent = info.needs_refresh
+    ? `面板连接 ${info.running}，已启用 ${installed}。${info.message}`
+    : info.message;
+}
+
+// 安全报告只显示在面板内。告警独立于网络更新状态，切换栏目不会将它清掉。
+function showStartupReport(warnings) {
+  const alert = byId('security-alert');
+  const summary = byId('security-summary');
+  if (!Array.isArray(warnings)) return;
+  alert.hidden = !warnings.length;
+  summary.textContent = warnings.length
+    ? '启动安全检查需要处理，请查看面板顶部提示。'
+    : '版本 ' + pluginVersion + ' 启动时未发现异常 · 已核对本机服务配置和插件文件';
+  alert.textContent = warnings.length
+    ? '启动安全检查提醒。' + warnings.join('') +
+      '如已启用记忆变更提示，请先在 Codex「设置 → 钩子」暂停 memory_changes。核对同名服务和安装来源，必要时从可信安装包重装，再重启 Codex 复查。'
+    : '';
+}
 
 // 发布说明按纯文本插入，GitHub 上的内容不能生成面板元素。
 function displayReleaseNotes(container, releases) {
@@ -339,8 +477,9 @@ async function checkForUpdate(refresh = true) {
   updateButton.textContent = '检查更新中…';
   try {
     const state = await call('check_updates', { refresh });
-    byId('installed-version').textContent = `版本 ${state.current}`;
-    if (state.checking) {
+    if (state.connection) showConnection(state.connection);
+    showStartupReport(state.startup_warnings);
+    if (state.checking || state.startup_warnings === null) {
       updatePoll = setTimeout(() => checkForUpdate(false), 450);
       return;
     }
@@ -348,8 +487,7 @@ async function checkForUpdate(refresh = true) {
     updateButton.disabled = !availableUpdate && !state.error;
     updateButton.classList.toggle('primary', Boolean(availableUpdate));
     updateButton.textContent = availableUpdate ? '可更新' : state.error ? '重试检查' : '已是最新';
-    byId('update-status').textContent = state.error
-      || (state.current !== state.running ? '请重新打开面板或开启新聊天以载入已安装版本。' : '');
+    byId('update-status').textContent = state.error || '';
     if (!byId('history').hidden) perform(loadUpdateHistory);
   } catch (error) {
     availableUpdate = null;
@@ -388,8 +526,8 @@ byId('install-update').addEventListener('click', async () => {
     const result = await call('install_update', { commit: accepted.commit }, 75000);
     availableUpdate = null;
     updateDialog.close();
-    byId('installed-version').textContent = `版本 ${result.current}`;
-    byId('update-status').textContent = '更新已安装。请重新打开面板或开启新聊天。';
+    showConnection(result.connection);
+    byId('update-status').textContent = '更新已安装。';
     updateButton.textContent = '已是最新';
     updateButton.disabled = true;
     updateButton.classList.remove('primary');
@@ -403,17 +541,23 @@ byId('install-update').addEventListener('click', async () => {
     byId('install-update').disabled = false;
   }
 });
-window.addEventListener('focus', () => checkForUpdate());
-document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) checkForUpdate();
-});
+// 面板重新可见或获得焦点时只同步当前栏目，停留期间不轮询。
+function refreshVisiblePanel() {
+  if (document.hidden) return;
+  checkForUpdate();
+  perform(refreshPersona);
+  refreshNotices();
+  if (connected && !memoryPanel.hidden && !writing && !confirmDialog.open
+    && searchState.timer === null && !searchState.pending) {
+    perform(() => refreshMemory({ background: true }));
+  }
+}
 
-setInterval(() => {
-  if (!connected || document.hidden || memoryPanel.hidden || writing || confirmDialog.open
-    || searchState.timer !== null || searchState.pending) return;
-  // 面板与聊天同时打开时同步聊天内的更新，失败后在下一次轮询重试。
-  refreshMemory({ background: true }).catch(() => {});
-}, 5000);
+window.addEventListener('focus', refreshVisiblePanel);
+document.addEventListener('visibilitychange', refreshVisiblePanel);
+window.addEventListener('pageshow', (event) => {
+  if (event.persisted) refreshVisiblePanel();
+});
 
 function selectTab(tab) {
   for (const item of tabs) {
@@ -423,12 +567,20 @@ function selectTab(tab) {
     byId(item.getAttribute('aria-controls')).hidden = !active;
   }
   status();
-  if (connected && tab === tabs[1]) perform(refreshMemory);
+  if (connected && tab === tabs[0]) perform(refreshPersona);
+  if (connected && tab === tabs[1]) {
+    refreshNotices();
+    perform(refreshMemory);
+  }
   if (connected && tab === tabs[2]) {
     perform(loadUpdateHistory);
     checkForUpdate();
   }
 }
+byId('notice-link').addEventListener('click', () => {
+  selectTab(tabs[1]);
+  tabs[1].focus();
+});
 for (const [index, tab] of tabs.entries()) {
   tab.addEventListener('click', () => selectTab(tab));
   tab.addEventListener('keydown', (event) => {
@@ -453,7 +605,7 @@ perform(async () => {
   post({ method: 'ui/notifications/initialized' });
   connected = true;
   updateControls();
-  byId('installed-version').textContent = `版本 ${pluginVersion}`;
+  refreshNotices();
   checkForUpdate();
   const [card, settings] = await Promise.all([call('read_persona'), call('get_auto_memory')]);
   showPersona(card);

@@ -3,6 +3,7 @@
     "dragon_memory": {
       "command": "python",
       "args": ["-B", "app/server.py"],
+      "env_vars": ["CODEX_HOME"],
       "cwd": "."
     }
   }

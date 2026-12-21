@@ -1,0 +1,17 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "dragon_memory",
+            "tool": "memory_changes",
+            "input": { "session": "${session_id}" },
+            "timeout": 1
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -9,17 +9,16 @@ from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
+from recall_rank import rank_for_recall
+
 
 # 全局库拒绝明显依赖当前项目的记录，范围判断仍以对话中的实际语义为准。
 PROJECT_REFERENCE = re.compile(r'(?:本|当前|这个|该)(?:项目|仓库|代码库)|\b(?:this|current)\s+(?:project|repo(?:sitory)?)\b', re.I)
 MEMORY_WORDS = re.compile(r'[\u3400-\u9fff]|[^\W_]+')
 RESIDENT_TAG = '常驻记忆'
 LEGACY_RESIDENT_TAG = '项目常驻'
-# 这些词单独重合不足以说明两件事相关，原样精确搜索仍可使用它们。
-GENERAL_TERMS = re.compile(r'项目|工作|任务|本轮|每轮|当前|相关|这些|哪些|如何|需要|约定|问题|一个|处理|一下')
-END_OF_WORK = re.compile(
-    r'收尾|收工|交付前|交付时|准备交付|即将交付|(?:工作|任务|本轮|每轮|项目)(?:即将)?(?:完成|结束)(?!率|度|量|数)'
-    r'|\b(?:wrap[ -]?up|before handoff)\b', re.I)
+QUERY_LIMIT = 12
+RECENT_LIMIT = 8
 
 
 def codex_home():
@@ -99,33 +98,6 @@ def has_tag(row, label):
 def fixed_memory(row):
     """判断条目是否受到用户固定保护。"""
     return has_tag(row, '用户固定')
-
-
-def rank_for_recall(rows, query):
-    """优先完整匹配，再用明确词语、中文相邻字及工作阶段找相关候选。"""
-    query = query.casefold().strip()
-    if not query:
-        return rows
-    exact_terms = query.split()
-    subject = GENERAL_TERMS.sub(' ', query)
-    words = {w for w in re.findall(r'[^\W_]+', subject) if len(w) > 1}
-    pairs = {run[i:i + 2] for run in re.findall(r'[\u3400-\u9fff]+', subject)
-             for i in range(len(run) - 1)}
-    closing = bool(END_OF_WORK.search(query))
-    ranked = []
-    for row in rows:
-        heading = (row['title'] + ' ' + row['tags']).casefold()
-        content = heading + ' ' + row['body'].casefold()
-        exact = all(term in content for term in exact_terms)
-        stage = closing and bool(END_OF_WORK.search(content))
-        literals = sum(word in content for word in words)
-        overlap = sum(pair in content for pair in pairs)
-        # 长句中偶然相同的两个汉字容易误召回；至少需两个字组，或明确的词或阶段命中。
-        if exact or stage or literals or overlap >= 2:
-            head_hits = sum(word in heading for word in words) + sum(pair in heading for pair in pairs)
-            ranked.append(((exact, stage, literals, head_hits, overlap), row))
-    ranked.sort(key=lambda item: item[0], reverse=True)
-    return [row for _, row in ranked]
 
 
 def review_memories(rows, title, body, tags, review_token):
@@ -239,26 +211,95 @@ class Store:
             db.execute("INSERT OR REPLACE INTO settings VALUES ('auto_memory', ?)", (enabled,))
             return enabled
 
+    @staticmethod
+    def revisions(db):
+        """读取全局记忆编号与修订号，检测新增、修改、合并和删除，无需读取正文。"""
+        return dict(db.execute('SELECT id, revision FROM memory ORDER BY id'))
+
+    def notice_snapshot(self, previous, limit):
+        """同一只读事务内比较修订号，仅在变更时读取至多 limit 条新版本。"""
+        if not self.database.is_file():
+            return {}, []
+        uri = self.database.absolute().as_uri() + '?mode=ro'
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.05)) as db:
+            db.execute('BEGIN')
+            current = self.revisions(db)
+            if previous is None or previous == current:
+                return current, []
+            changed = [key for key, rev in current.items() if previous.get(key) != rev]
+            if not changed:
+                return current, []
+            # 大批量导入时先按更新时间选编号，避免遗漏刚编辑的小编号条目。
+            keys = changed
+            if len(changed) > 128:
+                wanted = set(changed)
+                keys = []
+                for key, in db.execute('SELECT id FROM memory ORDER BY updated DESC, id DESC'):
+                    if key in wanted:
+                        keys.append(key)
+                        if len(keys) == limit:
+                            break
+            placeholders = ','.join('?' for _ in keys)
+            db.row_factory = sqlite3.Row
+            rows = db.execute(f'''SELECT id, title, body, tags FROM memory WHERE id IN ({placeholders})
+                                  ORDER BY updated DESC, id DESC LIMIT ?''', (*keys, limit))
+            return current, [dict(row) for row in rows]
+
+    def panel_memories(self, query, known_version=None, selected_id=None):
+        """列表和编辑区共享快照。筛选隐藏了所选条目时，仍核对它的修改和删除。"""
+        with closing(self.connect()) as db:
+            db.execute('BEGIN')
+            automatic = self.auto_enabled(db)
+            revision = hashlib.sha256(query.encode('utf-8') + b'\0')
+            if query.strip() and selected_id is not None:
+                revision.update(f'selected={selected_id};'.encode('ascii'))
+            for key, value in self.revisions(db).items():
+                revision.update(f'{key}:{value},'.encode('ascii'))
+            version = revision.hexdigest()
+            if known_version == version:
+                return {'unchanged': True, 'automatic': automatic}
+            items = self._search(db, query)
+            result = {'version': version, 'items': items, 'automatic': automatic}
+            if query.strip() and selected_id is not None and not any(row['id'] == selected_id for row in items):
+                selected = self._by_ids(db, [selected_id])
+                result['selection'] = selected[0] if selected else None
+            return result
+
+    @staticmethod
+    def _by_ids(db, keys):
+        """仅查询指定编号。超出 SQLite 整数范围的编号与不存在的编号同样跳过。"""
+        valid = [key for key in keys if -(2 ** 63) <= key < 2 ** 63]
+        if not valid:
+            return []
+        placeholders = ','.join('?' for _ in valid)
+        rows = db.execute(f'SELECT * FROM memory WHERE id IN ({placeholders}) ORDER BY updated DESC, id DESC',
+                          valid)
+        return [global_item(row) for row in rows]
+
     def search(self, query='', *, include_resident=False, limit=None, related=False, include_project_rules=False):
         """默认严格筛选；旧调用参数仍可用，limit 只限制普通结果。"""
-        terms = query.casefold().split()
-        with_resident = include_resident or include_project_rules
         with closing(self.connect()) as db:
-            rows = db.execute('SELECT * FROM memory ORDER BY updated DESC, id DESC')
-            rules = []
-            matches = []
-            for raw in rows:
-                row = global_item(raw)
-                if with_resident and has_tag(row, RESIDENT_TAG):
-                    rules.append(row)
-                    continue
-                if related or not terms:
+            return self._search(db, query, include_resident or include_project_rules, limit, related)
+
+    @staticmethod
+    def _search(db, query, with_resident=False, limit=None, related=False):
+        """复用本次读取的数据库连接，分别保留面板筛选和对话排序规则。"""
+        terms = query.casefold().split()
+        rows = db.execute('SELECT * FROM memory ORDER BY updated DESC, id DESC')
+        rules = []
+        matches = []
+        for raw in rows:
+            row = global_item(raw)
+            if with_resident and has_tag(row, RESIDENT_TAG):
+                rules.append(row)
+                continue
+            if related or not terms:
+                matches.append(row)
+            else:
+                content = ' '.join((row['title'], row['body'], row['tags'])).casefold()
+                if all(term in content or (term == LEGACY_RESIDENT_TAG and has_tag(row, RESIDENT_TAG))
+                       for term in terms):
                     matches.append(row)
-                else:
-                    content = ' '.join((row['title'], row['body'], row['tags'])).casefold()
-                    if all(term in content or (term == LEGACY_RESIDENT_TAG and has_tag(row, RESIDENT_TAG))
-                           for term in terms):
-                        matches.append(row)
         if related:
             matches = rank_for_recall(matches, query)
         return rules + matches[:limit]
@@ -270,6 +311,10 @@ class Store:
             if key is not None:
                 db.execute('BEGIN IMMEDIATE')
                 self.check_fixed(db, key, revision, confirm_fixed)
+                # 未修改的手动记录不增加修订号。将自动记录转为手动时仍须落库。
+                row = db.execute('SELECT * FROM memory WHERE id=? AND revision=?', (key, revision)).fetchone()
+                if row and row['origin'] == 'manual' and fields == (row['title'], row['body'], row['tags']):
+                    return dict(row)
             return self.write_memory(db, fields, 'manual', key=key, revision=revision)
 
     @staticmethod
@@ -346,18 +391,20 @@ class Store:
 
     def recall(self, query='', project_root=None, memory_ids=None):
         """提供适用记忆；指定 ID 时读取候选条目的完整正文。"""
-        if memory_ids is not None:
-            if not 1 <= len(memory_ids) <= 5:
-                raise ValueError('一次可按 ID 读取 1 到 5 条全局记忆。')
-            wanted = set(memory_ids)
-            notes = [note for note in self.search() if note['id'] in wanted]
-        else:
-            # 管理面板保留严格筛选；对话召回允许描述任务时带上记忆中没有的项目词。
-            notes = self.search(query, include_resident=True, limit=8, related=True)
-            for note in notes:
-                if len(note['body']) > 800:
-                    note['body'] = note['body'][:800] + '…'
-        return {'automatic': self.automatic(), 'global': notes,
+        if memory_ids is not None and not 1 <= len(memory_ids) <= 5:
+            raise ValueError('一次可按 ID 读取 1 到 5 条全局记忆。')
+        with closing(self.connect()) as db:
+            db.execute('BEGIN')
+            automatic = self.auto_enabled(db)
+            if memory_ids is not None:
+                notes = self._by_ids(db, memory_ids)
+            else:
+                limit = QUERY_LIMIT if query.strip() else RECENT_LIMIT
+                notes = self._search(db, query, with_resident=True, limit=limit, related=True)
+                for note in notes:
+                    if len(note['body']) > 800:
+                        note['body'] = note['body'][:800] + '…'
+        return {'automatic': automatic, 'global': notes,
                 'project': self.project_context(project_root) if project_root else None}
 
     def record(self, scope, title, body, tags='', *, project_root=None, automatic=False,

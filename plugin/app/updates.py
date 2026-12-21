@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -31,6 +32,30 @@ SNAPSHOT = re.compile(r'(.+)-(?:[0-9a-f]{40}|[0-9a-f]{64})')
 INCOMING = re.compile(r'\.incoming-[a-z0-9_]{8}')
 UNSAFE_PATH = re.compile(r'[\\:\x00-\x1f<>|"*?]|^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)', re.I)
 MAX_ARCHIVE = 16 * 1024 * 1024
+CHECK_INCOMPLETE = '本次启动安全检查未完成，请重启 Codex 后复查。'
+
+
+def host_instance(pid):
+    """区分重启后重复使用的进程号。系统不提供创建时间时沿用宿主进程号。"""
+    try:
+        if os.name == 'nt':
+            import ctypes
+            from ctypes import wintypes
+            kernel = ctypes.WinDLL('kernel32')
+            kernel.OpenProcess.restype = wintypes.HANDLE
+            handle = kernel.OpenProcess(0x1000, False, pid)
+            if handle:
+                try:
+                    times = (wintypes.FILETIME * 4)()
+                    if kernel.GetProcessTimes(wintypes.HANDLE(handle), *(ctypes.byref(t) for t in times)):
+                        return str((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime)
+                finally:
+                    kernel.CloseHandle(wintypes.HANDLE(handle))
+        elif sys.platform.startswith('linux'):
+            return Path(f'/proc/{pid}/stat').read_bytes().rsplit(b') ', 1)[1].split()[19].decode('ascii')
+    except (OSError, IndexError, ValueError):
+        pass
+    return ''
 
 
 def version_key(version):
@@ -122,8 +147,10 @@ class Updates:
 
     def __init__(self, plugin_root, store):
         """读取当前运行版本；更新记录保存在独立数据库。"""
+        self.plugin_root = plugin_root.resolve()
         self.version = json.loads((plugin_root / MANIFEST).read_text(encoding='utf-8'))['version']
         self.installed = self.version
+        self.connection = None
         self.home = store.home
         self.db_path = store.data_dir / 'updates.sqlite3'
         self.marketplace_cache = store.data_dir / 'marketplace-snapshots'
@@ -133,26 +160,152 @@ class Updates:
         self.update = None
         self.releases = []
         self.error = None
+        self.startup_key = None
+        self.security = None
+        self.security_deadline = time.monotonic() + 12
+
+    def startup(self):
+        """同一宿主、同一版本只有首个服务检查文件和服务。其他连接共享结果。"""
+        pid = os.getppid()
+        key = pid, self.version, host_instance(pid)
+        self.startup_key = key
+        try:
+            self.check_startup(key)
+        except (OSError, ValueError, sqlite3.Error, ImportError, SyntaxError, TypeError, AttributeError,
+                KeyError, IndexError, RuntimeError, subprocess.SubprocessError):
+            self.security = [CHECK_INCOMPLETE]
+        if self.security:
+            self.warn_startup(self.security)
+
+    def warn_startup(self, warnings):
+        """异常才加载系统提醒。无法写入标记或弹窗时保留面板和本机日志。"""
+        try:
+            from startup_alert import notify_once
+            pid, _, instance = self.startup_key
+            if not notify_once(self.db_path.parent, pid, instance, warnings, host_instance):
+                return
+        except (ImportError, OSError, RuntimeError, ValueError, SyntaxError):
+            if sys.stderr:
+                print('无法发送启动安全提醒，请查看插件面板。', file=sys.stderr)
+        if sys.stderr:
+            print('龙娘人设与记忆 · 启动安全检查提醒。' + ''.join(warnings), file=sys.stderr)
+
+    def check_startup(self, key):
+        """读取已有报告或认领检查。结束数据库事务后再执行外部检查和提醒。"""
+        try:
+            with closing(self.connect()) as db, db:
+                db.execute('''CREATE TABLE IF NOT EXISTS startup_reports (
+                    host INTEGER NOT NULL, version TEXT NOT NULL, instance TEXT NOT NULL,
+                    started INTEGER NOT NULL, warnings TEXT, PRIMARY KEY (host, version, instance))''')
+                db.execute('BEGIN IMMEDIATE')
+                row = self.report_row(db)
+                if row is not None:
+                    self.security = self.read_warnings(row)
+                    return
+                db.execute('INSERT INTO startup_reports VALUES (?, ?, ?, ?, NULL)', (*key, time.time_ns()))
+                db.execute('''DELETE FROM startup_reports WHERE rowid NOT IN
+                           (SELECT rowid FROM startup_reports ORDER BY started DESC LIMIT 16)''')
+                pin = None
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='install_integrity'").fetchone():
+                    pin = db.execute('SELECT * FROM install_integrity WHERE version=?', (self.version,)).fetchone()
+        except (OSError, ValueError, sqlite3.Error):
+            self.security = [CHECK_INCOMPLETE]
+            return
+
+        # 扫描及命令调用期间不占用数据库写锁。检查失败不影响普通记忆功能。
+        try:
+            from startup_security import inspect_startup
+            warnings = inspect_startup(self, pin)
+        except (ImportError, OSError, ValueError, TypeError, AttributeError, KeyError, IndexError,
+                SyntaxError, RuntimeError, subprocess.SubprocessError):
+            warnings = [CHECK_INCOMPLETE]
+        try:
+            with closing(self.connect()) as db, db:
+                db.execute('''UPDATE startup_reports SET warnings=?
+                           WHERE host=? AND version=? AND instance=?''',
+                           (json.dumps(warnings, ensure_ascii=False), *key))
+        except (OSError, sqlite3.Error):
+            warnings = warnings or [CHECK_INCOMPLETE]
+        self.security = warnings
+        self.state(refresh=True)
+
+    def report_row(self, db):
+        """读取当前宿主的报告，禁止复用上次启动的正常结果。"""
+        return db.execute('''SELECT started, warnings FROM startup_reports
+                          WHERE host=? AND version=? AND instance=?''', self.startup_key).fetchone()
+
+    def read_warnings(self, row):
+        """空列表表示已完成且无异常。首个服务过早退出时显示未完成，避免无限等待。"""
+        if row['warnings'] is None:
+            if time.time_ns() - row['started'] > 12_000_000_000:
+                return [CHECK_INCOMPLETE]
+            return None
+        result = json.loads(row['warnings'])
+        if not isinstance(result, list) or not all(isinstance(item, str) for item in result):
+            return [CHECK_INCOMPLETE]
+        return result
+
+    def startup_warnings(self):
+        """仅面板读取缓存。不同连接并发初始化时沿用更新页的短期等待。"""
+        if self.security is None and self.startup_key:
+            try:
+                with closing(self.connect()) as db:
+                    row = self.report_row(db)
+                if row is not None:
+                    self.security = self.read_warnings(row)
+            except (OSError, sqlite3.Error, ValueError):
+                # 首次创建表和面板初始化可能同时发生。
+                pass
+        if self.security is None and time.monotonic() >= self.security_deadline:
+            return [CHECK_INCOMPLETE]
+        return self.security
 
     def state(self, refresh=False):
         """后台检查只在加载或打开页面时发起，重复请求共享结果。"""
+        warnings = self.startup_warnings()
         with self.lock:
             if refresh and not self.checking and (not self.checked_at or time.monotonic() - self.checked_at >= 4):
                 self.checking = True
                 threading.Thread(target=self.check, daemon=True).start()
-            return {'current': self.installed, 'running': self.version, 'checking': self.checking,
+            return {'current': self.installed, 'running': self.version, 'connection': self.connection,
+                    'checking': self.checking, 'startup_warnings': warnings,
                     'update': self.update, 'error': self.error}
+
+    def connection_status(self):
+        """核对本次 MCP 连接与本机启用版本，独立于网络更新检查。"""
+        try:
+            installed = self.installed_version()
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            installed = None
+            message = '暂时无法通过 Codex 核对已启用版本，请稍后再试。'
+        else:
+            message = '未找到已启用的插件，请在 Codex 插件页检查安装状态。'
+        with self.lock:
+            if installed:
+                if installed != self.installed:
+                    self.update = None
+                self.installed = installed
+                self.connection = self.version_status(installed)
+            else:
+                self.connection = {'running': self.version, 'installed': None, 'needs_refresh': None,
+                                   'message': message}
+            return self.connection
+
+    def version_status(self, installed):
+        """只比较已核实的版本。每条聊天和侧栏可持有各自的连接。"""
+        stale = installed != self.version
+        message = ''
+        if stale:
+            message = '此连接仍在使用其他版本。请重载当前宿主的 MCP 连接，或重启 Codex 后回到原聊天。'
+        return {'running': self.version, 'installed': installed, 'needs_refresh': stale, 'message': message}
 
     def check(self):
         """比较正式版并准备跨版本发布说明，尚不下载或安装代码。"""
         error = None
         update = None
         published = None
+        self.connection_status()
         installed = self.installed
-        try:
-            installed = self.installed_version() or self.version
-        except (OSError, ValueError, TypeError, KeyError, AttributeError):
-            pass
         try:
             official = {}
             for release in github_api('releases?per_page=10'):
@@ -164,6 +317,7 @@ class Updates:
                                                   'published_at': release.get('published_at'),
                                                   'notes': (release.get('body') or '此版本没有附发布说明。')[:4500]})
             published = sorted(official.values(), key=lambda item: version_key(item['version']), reverse=True)
+            self.cache_releases(published)
             newer = [item for item in published if version_key(item['version']) > version_key(installed)]
             if newer:
                 latest = newer[0]
@@ -174,7 +328,10 @@ class Updates:
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             error = '暂时无法检查 GitHub 更新，请稍后重试。'
         with self.lock:
-            self.installed, self.update, self.error = installed, update, error
+            # 网络请求期间可能完成了其他窗口的安装，保留较新的本机诊断结果。
+            if self.installed == installed:
+                self.update = update
+            self.error = error
             if published is not None:
                 self.releases = published
             self.checked_at = time.monotonic()
@@ -279,17 +436,25 @@ class Updates:
         return destination
 
     def save_snapshot(self, commit, version):
-        """下载固定提交并把发布包保存为 Codex 的本地安装源。"""
+        """从本次下载计算基准，不能直接将已有的同名快照视为可信文件。"""
+        from startup_security import package_digest
         try:
             archive = fetch(f'https://codeload.github.com/{REPOSITORY}/zip/{commit}', MAX_ARCHIVE)
-            return self.stage_snapshot(version, commit, lambda staged: unpack_package(archive, staged, version))
+            with tempfile.TemporaryDirectory() as folder:
+                incoming = Path(folder)
+                unpack_package(archive, incoming, version)
+                digest = package_digest(incoming / 'plugin')
+                snapshot = self.stage_snapshot(version, commit, lambda staged: shutil.copytree(incoming, staged))
+            return snapshot, digest
         except (OSError, RuntimeError, zipfile.BadZipFile) as error:
             raise ValueError('无法读取或保存 GitHub 更新包。') from error
 
     def install_local(self, package_root):
         """首次安装以及从旧更新器迁移时，使用稳定的本地安装源。"""
+        from startup_security import package_digest, pin_installation
         version = self.version
         validate_package(package_root, version)
+        expected = package_digest(package_root / 'plugin', source=True)
         paths = [CATALOG, PERSONA_TEMPLATE, *sorted(file.relative_to(package_root)
                                  for file in (package_root / 'plugin').rglob('*')
                                  if file.is_file() and '__pycache__' not in file.parts
@@ -320,6 +485,7 @@ class Updates:
             if previous and version_key(previous) > version_key(version):
                 return previous
             destination = self.stage_snapshot(version, digest.hexdigest(), copy_package)
+            pin_installation(db, version, destination, expected)
             if self.marketplace_source(allow_missing=True) is None:
                 self.cli('marketplace', 'add', str(destination))
                 self.cli('add', PLUGIN_ID)
@@ -397,10 +563,30 @@ class Updates:
             rows = db.execute('SELECT * FROM updates ORDER BY installed_at DESC LIMIT 10')
             return [{**row, 'notes': json.loads(row['notes'])} for row in rows]
 
+    def cache_releases(self, published):
+        """只缓存公开发布说明供其他连接离线查看，安装目标仍需在线确认。"""
+        try:
+            with closing(self.connect()) as db, db:
+                db.execute('CREATE TABLE IF NOT EXISTS release_cache (id INTEGER PRIMARY KEY, notes TEXT NOT NULL)')
+                data = json.dumps(published, ensure_ascii=False)
+                db.execute('''INSERT INTO release_cache VALUES (1, ?) ON CONFLICT(id)
+                              DO UPDATE SET notes=excluded.notes WHERE notes != excluded.notes''', (data,))
+        except (OSError, sqlite3.Error):
+            pass
+
     def release_history(self):
         """每次正式发布展示一条；离线时仍可回看随安装保存的说明。"""
         with self.lock:
             releases = {item['version']: dict(item) for item in self.releases}
+        if not releases and self.db_path.exists():
+            try:
+                with closing(self.connect()) as db:
+                    row = db.execute('SELECT notes FROM release_cache WHERE id=1').fetchone()
+                if row:
+                    releases = {item['version']: item for item in json.loads(row['notes'])
+                                if VERSION.fullmatch(item['version'])}
+            except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
+                pass
         for update in self.history():
             for release in update['notes']:
                 releases.setdefault(release['version'], dict(release))
@@ -421,7 +607,9 @@ class Updates:
             if previous is None:
                 raise ValueError('Codex 尚未启用此插件，请先从插件页启用。')
             if version_key(previous) < version_key(version):
-                snapshot = self.save_snapshot(commit, version)
+                from startup_security import pin_installation
+                snapshot, expected = self.save_snapshot(commit, version)
+                pin_installation(db, version, snapshot, expected)
                 self.activate_marketplace(snapshot, version)
                 db.execute('INSERT OR REPLACE INTO updates VALUES (?, ?, ?, ?)',
                            (version, previous, datetime.now(UTC).isoformat(), json.dumps(update['releases'], ensure_ascii=False)))
@@ -431,4 +619,5 @@ class Updates:
                 version = previous
         with self.lock:
             self.installed, self.update, self.error = version, None, None
-        return {'current': version, 'running': self.version}
+            self.connection = self.version_status(version)
+        return {'current': version, 'running': self.version, 'connection': self.connection}
