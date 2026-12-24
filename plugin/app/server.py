@@ -54,7 +54,10 @@ PANEL['_meta'] = {
     'ui': {'resourceUri': URI},
     'openai/ui': {'entrypoints': [{'type': 'global'}]},
 }
-icon_path = APP_DIR / 'icon.png'
+# 侧栏用 open_panel 的透明轮廓着色，插件列表与输入框仍通过清单读取彩色图标。
+icon_path = APP_DIR / 'sidebar-icon.png'
+if not icon_path.is_file():
+    icon_path = APP_DIR / 'icon.png'
 if icon_path.is_file():
     icon_data = base64.b64encode(icon_path.read_bytes()).decode('ascii')
     PANEL['icons'] = [{'src': f'data:image/png;base64,{icon_data}', 'mimeType': 'image/png', 'sizes': ['64x64']}]

@@ -352,6 +352,9 @@ class Updates:
                 encoding='utf-8', env={**os.environ, 'CODEX_HOME': str(self.home)},
             )
         except (OSError, subprocess.SubprocessError) as error:
+            if (isinstance(error, subprocess.CalledProcessError)
+                    and 'failed to detach plugin cache entry' in (error.stderr or '')):
+                raise ValueError('Codex 无法替换旧插件缓存。请退出占用该目录的 Codex 后重试。') from error
             raise ValueError('Codex 未完成更新安装，请重试。') from error
         return json.loads(result.stdout)
 
@@ -492,7 +495,7 @@ class Updates:
                 if self.installed_version() != version:
                     raise ValueError('Codex 尚未确认新版本已启用。')
             else:
-                self.activate_marketplace(destination, version)
+                self.activate_marketplace(destination, version, expected)
             if db.execute('SELECT pending FROM persona_setup WHERE id = 1').fetchone()[0]:
                 initialize_persona(self.home, destination / PERSONA_TEMPLATE)
                 db.execute('UPDATE persona_setup SET pending = 0 WHERE id = 1')
@@ -524,16 +527,24 @@ class Updates:
                 # Windows 或其他窗口尚在使用时，留待下次安装再清理。
                 continue
 
-    def activate_marketplace(self, destination, version):
+    def activate_marketplace(self, destination, version, expected):
         """切换持久安装源并核对安装，失败时恢复原来源。"""
+        from startup_security import package_digest
+
+        def matches_package():
+            """同版本重新安装时，Codex 可能仍在使用先前的缓存。"""
+            cache = self.home / 'plugins/cache' / MARKETPLACE / 'dragon-memory' / version
+            return (self.installed_version() == version and cache.is_dir()
+                    and package_digest(cache) == expected)
+
         previous_source = self.marketplace_source()
         desired_source = str(destination.resolve())
         try:
             self.set_marketplace_source(desired_source)
-            if self.installed_version() != version:
+            if not matches_package():
                 self.cli('add', PLUGIN_ID)
-            if self.installed_version() != version:
-                raise ValueError('Codex 尚未确认新版本已启用。')
+                if not matches_package():
+                    raise ValueError('Codex 启用的版本或缓存文件与安装包不一致。')
         except (OSError, ValueError, subprocess.SubprocessError):
             current = Path(self.marketplace_source()).resolve()
             if current == Path(desired_source) and current != Path(previous_source).resolve():
@@ -610,7 +621,7 @@ class Updates:
                 from startup_security import pin_installation
                 snapshot, expected = self.save_snapshot(commit, version)
                 pin_installation(db, version, snapshot, expected)
-                self.activate_marketplace(snapshot, version)
+                self.activate_marketplace(snapshot, version, expected)
                 db.execute('INSERT OR REPLACE INTO updates VALUES (?, ?, ?, ?)',
                            (version, previous, datetime.now(UTC).isoformat(), json.dumps(update['releases'], ensure_ascii=False)))
                 db.execute('DELETE FROM updates WHERE version NOT IN (SELECT version FROM updates ORDER BY installed_at DESC LIMIT 10)')
