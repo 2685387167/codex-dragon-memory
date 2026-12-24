@@ -1,6 +1,6 @@
 {
   "name": "dragon-memory",
-  "version": "1.3.3",
+  "version": "1.3.4",
   "description": "在本机管理人设、全局记忆和项目存档。可选记忆变更提示，让已有聊天及时察觉新约定。",
   "skills": "./skills/",
   "interface": {
